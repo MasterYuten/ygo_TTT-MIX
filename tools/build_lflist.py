@@ -185,7 +185,8 @@ def main() -> int:
     old_by_title = {s.title: s for s in old_sections}
 
     lines: list[str] = list(header)
-    reports: list[str] = []
+    rows: list[str] = []   # 每个分段一行，最后拼成一张表
+    notes: list[str] = []
 
     for rule in sections:
         title = rule["title"]
@@ -200,24 +201,17 @@ def main() -> int:
         lines.append("")
         st = sec.stats
 
-        reports.append(
-            f"### {title}\n"
-            f"- 全集 {len(universe)} 张（剔除异画 {len(alts)}、衍生物 {len(tokens)} 后 {len(universe) - len(alts) - len(tokens)} 张）\n"
-            f"- 卡池 {st['pool']} 张（剔除异画卡和衍生物后 {st['pool'] - st['pool_alts'] - st['pool_tokens']} 张，"
-            f"异画卡 {st['pool_alts']} 张，衍生物 {st['pool_tokens']} 张）\n"
-            f"- 禁卡 {st['forbidden']}（环境内禁卡 {st['env_forbidden']}，"
-            f"环境外自动禁 {st['ext_forbidden']}）\n"
-            f"- 限制 {st['limit']}，准限 {st['semi']}\n"
-            f"- 本次新增禁卡 {len(new_ids)} 张"
-            + ("：" + "、".join(f"{names.get(i) or '?'}({i})" for i in new_ids[:20])
-               + ("……" if len(new_ids) > 20 else "") if new_ids else "")
-            + "\n"
-        )
+        rows.append(f"| {title} | {st['pool']} | {st['pool_alts']} / {st['pool_tokens']} | "
+                    f"{st['forbidden']}（{st['env_forbidden']} + {st['ext_forbidden']}） | "
+                    f"{st['limit']} | {st['semi']} | {len(new_ids)} |")
+        if new_ids:
+            names_new = "、".join(f"{names.get(i) or '?'}({i})" for i in new_ids[:20])
+            notes.append(f"> {title} 新增禁卡 {len(new_ids)} 张：{names_new}"
+                         + ("……" if len(new_ids) > 20 else ""))
         ghost = sorted(set(sec.limits) - known)
         if ghost:
-            reports.append(
-                f"- 表内有 {len(ghost)} 个卡号不在当前卡库（上游已删卡，按旧表保留），"
-                f"示例 {ghost[:5]}\n")
+            notes.append(f"> {title} 表内有 {len(ghost)} 个卡号不在当前卡库"
+                         f"（上游已删卡，按旧表保留），示例 {ghost[:5]}")
         for cid in st["dropped"]:
             print(f"[提示] {title}: {cid} 已不在卡池，改为禁卡", file=sys.stderr)
 
@@ -227,12 +221,20 @@ def main() -> int:
     with open(args.out, "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(lines).rstrip() + tail)
 
-    summary = "\n".join(reports)
+    summary = "\n".join([
+        "| 分段 | 卡池 | 异画 / 衍生物 | 禁卡（环境内 + 环境外） | 限制 | 准限 | 新增禁卡 |",
+        "|---|---|---|---|---|---|---|",
+        *rows,
+    ])
+    if notes:
+        summary += "\n\n" + "\n".join(notes)
     print(summary)
     if args.report:
         with open(args.report, "w", encoding="utf-8", newline="\n") as f:
-            f.write("## 禁限表重建\n\n"
-                    f"全集卡库：`{Path(args.cards).name}`（{len(universe)} 张）\n\n" + summary)
+            f.write(f"## 禁限表重建\n\n"
+                    f"- 全集 `{Path(args.cards).name}` {len(universe)} 张"
+                    f"（剔除异画 {len(alts)}、衍生物 {len(tokens)} 后 "
+                    f"{len(universe) - len(alts) - len(tokens)} 张）\n\n" + summary + "\n")
     return 0
 
 

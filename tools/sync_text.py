@@ -19,9 +19,16 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from lflist_common import manual_block
+
 AI_PREFIX = "【AI专用卡】"
 MARK_RE = re.compile(r"\n*★[^\n]*环境\s*$")
+# 标记不在末尾（如有人手工追加了一行）时 split_desc 认不出它，这里留一份宽松匹配给守门用
+MARK_ANY = re.compile(r"★[^\n]*?环境")
 OVERLAYS = ("5_", "6_")
+# PR 正文的长度上限：字段对照与逐卡 diff 各自留一个口子，超出的落到 --detail-report
+DATA_ROWS_MAX = 80
+DIFF_LINES_MAX = 60
 
 # 会改变对局强度的字段：变化多为源数，报告里单独告警
 STAT_FIELDS = {"type", "atk", "def", "level", "race", "attribute"}
@@ -77,6 +84,39 @@ def summarize(planned):
     return t_ids, d_ids, t_rec, d_rec
 
 
+def change_kinds(c: dict) -> str:
+    """这次改了什么：卡名 / 效果文本 / 卡片字段。"""
+    return "、".join(x for x, f in (
+        ("卡名", c["name_new"] != c["name_old"]),
+        ("效果文本", c["desc_new"] != c["desc_old"]),
+        ("卡片字段", bool(c["data_diffs"]))) if f)
+
+
+def overlay_hits(planned, overlays) -> list[tuple[dict, str]]:
+    """改动卡里同时出现在 5/6 号库的，按卡号去重后返回（同一张卡可能在多个池里各改一次）。"""
+    hits: dict[int, tuple[dict, str]] = {}
+    for c in (c for i in planned for c in i["changes"]):
+        where = "、".join(n for n, ids in overlays.items() if c["id"] in ids)
+        if where and c["id"] not in hits:
+            hits[c["id"]] = (c, where)
+    return list(hits.values())
+
+
+def manual_fragment(planned, overlays) -> str:
+    """「需人工处理」里的覆盖层小节：本次改的卡同时也在 5/6 号库。没有命中返回空串。"""
+    hit = overlay_hits(planned, overlays)
+    if not hit:
+        return ""
+    lines = [f"### 覆盖层文本命中（{len(hit)} 张）", "",
+             "这些卡本次在 1-4 号库里改了，同时也在覆盖层里。覆盖层要不要跟着改由你判断"
+             "（源数改效果 → `5_Neweffect`；简中先行 → `6_SC_Newtext`），本流程不写这两库。",
+             "",
+             "| 卡号 | 卡名 | 所在覆盖层 | 本次改动 |", "|---|---|---|---|"]
+    lines += [f"| {c['id']} | {c['name_new']} | {where} | {change_kinds(c)} |"
+              for c, where in hit]
+    return "\n".join(lines)
+
+
 def data_cols(con: sqlite3.Connection) -> list[str]:
     return [r[1] for r in con.execute("PRAGMA table_info(datas)") if r[1] != "id"]
 
@@ -104,7 +144,7 @@ def load_ids(path: Path) -> set[int]:
         con.close()
 
 
-def diff_block(old: str, new: str) -> list[str]:
+def diff_block(old: str, new: str, limit: int | None = 60) -> list[str]:
     """改前/改后逐行差异。只留增删与上下文行，不带 diff 的文件头与行号。"""
     if old == new:
         return []
@@ -113,8 +153,8 @@ def diff_block(old: str, new: str) -> list[str]:
     body = lines[2:]
     if sum(1 for x in body if x.startswith("@@")) == 1:
         body = [x for x in body if not x.startswith("@@")]
-    if len(body) > 60:
-        body = body[:60] + [f"…（diff 共 {len(body)} 行，已截断）"]
+    if limit is not None and len(body) > limit:
+        body = body[:limit] + [f"…（diff 共 {len(body)} 行，已截断）"]
     return body
 
 
@@ -182,7 +222,7 @@ def apply(planned) -> None:
             con.close()
 
 
-def render(planned, overlays, dry, over_text, over_data, max_text, max_data,
+def render(planned, dry, over_text, over_data, max_text, max_data,
            cards_n, src) -> str:
     done = "待改" if (dry or over_text or over_data) else "已改"
     t_ids, d_ids, t_rec, d_rec = summarize(planned)
@@ -191,11 +231,18 @@ def render(planned, overlays, dry, over_text, over_data, max_text, max_data,
     for i in planned:
         t = sum(1 for c in i["changes"] if text_changed(c))
         d = sum(1 for c in i["changes"] if c["data_diffs"])
-        lines.append(f"- {i['target'].name}：文本{done} {t} 张、字段{done} {d} 张、"
-                     f"上游查无保持原样 {i['missing']} 张")
-    lines.append(f"- 合计{done} **{len(t_ids | d_ids)} 张卡**"
-                 f"（文本 {len(t_ids)}、字段 {len(d_ids)}；库内记录 {t_rec + d_rec} 条；"
-                 f"单次上限 文本 {max_text} / 字段 {max_data}）")
+        if t or d:
+            parts = [f"文本{done} {t} 张" if t else "", f"字段{done} {d} 张" if d else ""]
+            lines.append(f"- {i['target'].name}：" + "、".join(p for p in parts if p))
+    if not (t_ids or d_ids):
+        lines.append("- 各卡池均已与上游一致，无改动")
+    missing = sum(i["missing"] for i in planned)
+    if missing:
+        lines.append(f"- 上游查无此码（自定义卡）保持原样 {missing} 条")
+    if t_ids or d_ids:
+        lines.append(f"- 合计{done} **{len(t_ids | d_ids)} 张卡**"
+                     f"（文本 {len(t_ids)}、字段 {len(d_ids)}；库内记录 {t_rec + d_rec} 条；"
+                     f"单次上限 文本 {max_text} / 字段 {max_data}）")
     lines.append("")
 
     if over_text or over_data:
@@ -221,13 +268,14 @@ def render(planned, overlays, dry, over_text, over_data, max_text, max_data,
                              f"{d['old']} → {d['new']}")
             lines.append("")
 
-        lines += ["| 卡号 | 卡名 | 卡池 | 字段 | 改前 → 改后 |", "|---|---|---|---|---|"]
-        for c, d in data_rows[:80]:
+        lines += [f"#### 逐行对照（{len(data_rows)} 行）", "",
+                  "| 卡号 | 卡名 | 卡池 | 字段 | 改前 → 改后 |", "|---|---|---|---|---|"]
+        for c, d in data_rows[:DATA_ROWS_MAX]:
             flag = "⚠️ " if d["col"] in STAT_FIELDS else ""
             lines.append(f"| {c['id']} | {c['name_new']} | {c['file']} | "
                          f"{flag}`{d['col']}` | {d['old']} → {d['new']} |")
-        if len(data_rows) > 80:
-            lines.append(f"| … | | | | 共 {len(data_rows)} 行，已截断 |")
+        if len(data_rows) > DATA_ROWS_MAX:
+            lines.append(f"| … | | | | 共 {len(data_rows)} 行，已截断（完整表见运行 Artifact） |")
         lines.append("")
 
     text_changes = [c for i in planned for c in i["changes"] if text_changed(c)]
@@ -238,31 +286,54 @@ def render(planned, overlays, dry, over_text, over_data, max_text, max_data,
             lines.append(f"| {c['id']} | {c['name_new']} | {c['file']} | "
                          f"{'改' if c['name_new'] != c['name_old'] else '—'} | "
                          f"{'改' if c['desc_new'] != c['desc_old'] else '—'} |")
-        lines.append("")
+        lines += ["", f"#### 逐卡明细（{len(text_changes)} 张）", ""]
         for c in text_changes:
-            lines += [f"#### {c['id']} {c['name_new']}（{c['file']}）", ""]
+            lines += [f"**{c['id']} {c['name_new']}**（`{c['file']}`）"]
             if c["name_new"] != c["name_old"]:
-                lines.append(f"- 卡名：`{c['name_old']}` → `{c['name_new']}`")
+                lines += ["", f"- 卡名：`{c['name_old']}` → `{c['name_new']}`"]
             if c["desc_new"] != c["desc_old"]:
                 lines += ["", "```diff"] + diff_block(c["desc_old"], c["desc_new"]) + ["```"]
             lines.append("")
 
-    hit = [c for i in planned for c in i["changes"]
-           if any(c["id"] in ids for ids in overlays.values())]
-    if hit:
-        lines += ["### ⚠️ 以下改动卡同时出现在覆盖层，请判断是否同步对照库", "",
-                  "> 5/6 号库不会被本流程修改；若是效果变更、简中先行文本或卡片字段变更，"
-                  "需要人工确认是否更新对照库。", "",
-                  "| 卡号 | 卡名 | 出现在 | 本次改动 |", "|---|---|---|---|"]
-        for c in hit:
-            where = "、".join(n for n, ids in overlays.items() if c["id"] in ids)
-            what = "、".join(x for x, f in (
-                ("卡名", c["name_new"] != c["name_old"]),
-                ("效果文本", c["desc_new"] != c["desc_old"]),
-                ("卡片字段", bool(c["data_diffs"]))) if f)
-            lines.append(f"| {c['id']} | {c['name_new']} | {where} | {what} |")
-        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
 
+
+def data_rows_of(planned) -> list[tuple[dict, dict]]:
+    return [(c, d) for i in planned for c in i["changes"] for d in c["data_diffs"]]
+
+
+def text_changes_of(planned) -> list[dict]:
+    return [c for i in planned for c in i["changes"] if text_changed(c)]
+
+
+def needs_detail(planned) -> bool:
+    """正文里是否真有被截断的明细——没有就不写 detail 文件，免得 Artifact 里全是空表。"""
+    if len(data_rows_of(planned)) > DATA_ROWS_MAX:
+        return True
+    return any(c["desc_new"] != c["desc_old"]
+               and len(diff_block(c["desc_old"], c["desc_new"], None)) > DIFF_LINES_MAX
+               for c in text_changes_of(planned))
+
+
+def detail_report(planned) -> str:
+    """全量明细：正文里被截断的两处（字段逐行对照、逐卡 diff）在这里一行不砍。"""
+    data_rows = data_rows_of(planned)
+    text_changes = text_changes_of(planned)
+    lines = ["## 卡片同步：全量明细", ""]
+    if data_rows:
+        lines += [f"### 卡片字段逐行对照（全量 {len(data_rows)} 行）", "",
+                  "| 卡号 | 卡名 | 卡池 | 字段 | 改前 → 改后 |", "|---|---|---|---|---|"]
+        lines += [f"| {c['id']} | {c['name_new']} | {c['file']} | `{d['col']}` | "
+                  f"{d['old']} → {d['new']} |" for c, d in data_rows]
+        lines.append("")
+    if text_changes:
+        lines += [f"### 逐卡文本 diff（全量 {len(text_changes)} 张）", ""]
+        for c in text_changes:
+            lines += [f"**{c['id']} {c['name_new']}**（`{c['file']}`）", ""]
+            if c["name_new"] != c["name_old"]:
+                lines += [f"- 卡名：`{c['name_old']}` → `{c['name_new']}`", ""]
+            if c["desc_new"] != c["desc_old"]:
+                lines += ["```diff"] + diff_block(c["desc_old"], c["desc_new"], None) + ["```", ""]
     return "\n".join(lines).rstrip() + "\n"
 
 
@@ -271,6 +342,10 @@ def main() -> int:
     ap.add_argument("--cards", required=True, help="上游 cards.cdb")
     ap.add_argument("--rules", required=True, help="tools/lflist-rules.json")
     ap.add_argument("--report")
+    ap.add_argument("--manual-report",
+                    help="另存一份「需人工处理」小节，由工作流与其他待办合并到 PR 正文最前面")
+    ap.add_argument("--detail-report",
+                    help="正文明细被截断时，把全量字段对照与逐卡 diff 另存到这里（Artifact 用）")
     ap.add_argument("--max-changes", type=int, default=200,
                     help="单次允许改动的文本张数上限，超过则整批不写库")
     ap.add_argument("--max-datas", type=int, default=300,
@@ -299,11 +374,22 @@ def main() -> int:
     if not args.dry_run and not (over_text or over_data):
         apply(planned)
 
-    text = render(planned, overlays, args.dry_run, over_text, over_data,
+    text = render(planned, args.dry_run, over_text, over_data,
                   args.max_changes, args.max_datas, len(cards), Path(args.cards).name)
+    frag = manual_fragment(planned, overlays)
+    if args.manual_report:
+        # 单独成文件，工作流把它和异画那边的待办合成一节贴到最前面
+        Path(args.manual_report).write_text(frag + "\n" if frag else "",
+                                            encoding="utf-8", newline="\n")
+    else:
+        text = manual_block([frag]) + text
     print(text)
     if args.report:
         Path(args.report).write_text(text, encoding="utf-8", newline="\n")
+    # 只在正文真被截断时写，避免每轮都产出一份与正文相同的 Artifact
+    if args.detail_report and needs_detail(planned):
+        Path(args.detail_report).write_text(detail_report(planned),
+                                            encoding="utf-8", newline="\n")
 
     if over_text or over_data:
         print(f"[中止] 文本 {len(t_ids)} 张（上限 {args.max_changes}）、"

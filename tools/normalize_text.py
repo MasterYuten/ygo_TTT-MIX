@@ -113,20 +113,23 @@ def main() -> int:
         finally:
             con.close()
 
+    verb = "待统一" if args.dry_run else "统一"
     lines = ["## 效果文本行尾统一（CRLF）", "",
-             "> 上游 `cards.cdb` 的 `desc` 一律 CRLF。本步骤只改行尾、不改内容，"
-             "写库前逐卡断言「折叠行尾后完全相同」。", ""]
-    lines += stats
-    lines += ["", f"- 合计检查 {checked} 张，"
-                  f"{'待统一' if args.dry_run else '统一'} **{changed_total}** 张"]
+             (f"- {len(targets)} 个卡库共 {checked} 张 desc 行尾均已是 CRLF，无需改动"
+              if not changed_total else
+              f"- 合计检查 {checked} 张，{verb} **{changed_total}** 张")]
+    if changed_total:
+        lines += ["", "> 只改行尾、不改内容；写库前逐卡断言「折叠行尾后完全相同」。", ""]
+        lines += stats
 
     if details:
         sample = details[: args.samples]
-        lines += ["", f"### 样本（共 {len(details)} 张，列前 {len(sample)} 张）", "",
+        lines += ["", f"#### 样本（共 {len(details)} 张，列前 {len(sample)} 张）", "",
+                  "> 统一行尾后同一张卡的可见文本完全相同，逐张 diff 只会是行尾噪音，"
+                  "所以只看有没有、不列内容差异。", "",
                   "| 库 | 卡号 | 卡名 | 改前行尾 | 改后行尾 |", "|---|---|---|---|---|"]
         lines += [f"| {f} | {cid} | {nm} | {old} | CRLF |"
                   for f, cid, nm, old in sample]
-        lines += ["", "> 统一行尾后同一张卡的可见文本完全相同，逐张 diff 只会是行尾噪音。"]
 
     text = "\n".join(lines).rstrip() + "\n"
     print(text)

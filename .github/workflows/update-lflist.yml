@@ -147,6 +147,8 @@ jobs:
             --cards /tmp/cards.cdb \
             --rules tools/lflist-rules.json \
             --report /tmp/text.md \
+            --manual-report /tmp/manual-sync.md \
+            --detail-report /tmp/detail-text.md \
             --max-changes "${{ inputs.max_text || '200' }}" \
             --max-datas "${{ inputs.max_data || '300' }}"
 
@@ -168,7 +170,24 @@ jobs:
             --rules tools/lflist-rules.json \
             --pics TTT-MIX/pics \
             --deny tools/adopt-deny.txt \
-            --report /tmp/adopt.md
+            --report /tmp/adopt.md \
+            --manual-report /tmp/manual-adopt.md \
+            --detail-report /tmp/detail-adopt.md
+
+      - name: 收录异画（按选项跳过时留占位）
+        # 上一步被 if 跳过时不会产出任何文件。这里补一份占位报告，
+        # 让汇总步骤能区分「按选项跳过」和「步骤没跑/没生成报告」。
+        if: github.event_name == 'workflow_dispatch' && !inputs.adopt
+        run: |
+          set -euo pipefail
+          {
+            echo "## 异画收录"
+            echo
+            echo "- 本次为手动运行且关闭了 \`adopt\` 选项：收录与 5 号库镜像**按选项跳过**，"
+            echo "  未生成收录报告。禁表仍照常重建。"
+          } > /tmp/adopt.md
+          # 人工待办文件保持空，汇总步骤按「有内容才出小节」处理
+          : > /tmp/manual-adopt.md
 
       - name: 重建禁限表
         run: |
@@ -219,28 +238,65 @@ jobs:
 
       - name: 汇总报告
         run: |
+          set -euo pipefail
+          # 会写报告的步骤一定产出文件（内容可以为空），所以「文件不存在」只意味着步骤没跑。
+          # 这里用 -f 判存在、-s 判有内容：按选项跳过、步骤没跑、步骤失败三种情况分开写，
+          # 不要都落成同一句 fallback（旧版就把「跳过」写成了「跳过」，掩盖了「没生成」）。
+          emit() {
+            if [ -f "$1" ]; then cat "$1"; else echo "- $2"; fi
+            echo
+          }
           {
-            # 行尾、卡片、异画三份报告自带标题，这里只在前面补分隔
-            cat /tmp/normalize.md 2>/dev/null || echo "（行尾统一失败，未生成报告）"
-            echo
-            cat /tmp/text.md 2>/dev/null || echo "（卡片同步失败，未生成报告）"
-            echo
-            cat /tmp/adopt.md 2>/dev/null || echo "（异画收录跳过）"
-            echo
-            cat /tmp/report.md
-            echo
+            # 两条人工待办（覆盖层命中 / 6 号库缺异画行）合成一节放最前面，
+            # 否则维护者会在一长串摘要里漏掉，或者要翻两个地方分别看
+            manual=()
+            for f in /tmp/manual-sync.md /tmp/manual-adopt.md; do
+              if [ -s "$f" ]; then manual+=("$f"); fi
+            done
+            if [ ${#manual[@]} -gt 0 ]; then
+              echo "## ⚠️ 需人工处理"
+              echo
+              echo "> 下面这些本流程**不会自动改**，脚本也不猜语义，请人工逐项判断。"
+              echo
+              for f in "${manual[@]}"; do
+                cat "$f"
+                echo
+              done
+            fi
+            # 合并即生效的副作用，紧跟其后说明
+            if [ -n "$(git status --porcelain -- tools/lflist-state.json)" ]; then
+              echo "> 合并本 PR 会把 \`tools/lflist-state.json\` 的 \`cards_sha\` 一起写入，"
+              echo "> 之后的定时任务才会认为这个上游版本已同步。"
+              echo
+            fi
+            # 四份报告自带标题，正文里的明细是展开的，不再收进 <details>
+            emit /tmp/normalize.md "行尾统一：**步骤未运行，没有生成报告**"
+            emit /tmp/text.md "卡片同步：**步骤未运行，没有生成报告**"
+            emit /tmp/adopt.md "异画收录：**步骤未运行，没有生成报告**"
+            emit /tmp/report.md "禁限表重建：**步骤未运行，没有生成报告**"
             echo "## 改动文件"
+            echo
             echo '```'
             git status --porcelain
             echo '```'
-            echo
-            # 只有真的写了 state 才提示，否则会误导
-            if git status --porcelain -- tools/lflist-state.json | grep -q .; then
-              echo "> 合并本 PR 会把 \`tools/lflist-state.json\` 的 \`cards_sha\` 一起写入，"
-              echo "> 之后的定时任务才会认为这个上游版本已同步。"
+            # 明细被截断时才有这两份文件（脚本只在超限时写）
+            if compgen -G "/tmp/detail-*.md" > /dev/null; then
+              echo
+              echo "> 上面被截断的明细（逐卡 diff / 逐行字段 / 待写镜像）完整版见本次运行的"
+              echo "> Artifact「报告明细」：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
             fi
           } > /tmp/pr-body.md
           cat /tmp/pr-body.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传报告明细
+        # 明细没超限时脚本不写这两份文件，用 if-no-files-found: ignore 兜住
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: 报告明细
+          path: /tmp/detail-*.md
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: 开 PR
         if: inputs.dry_run != true

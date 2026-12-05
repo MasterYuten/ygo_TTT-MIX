@@ -4,7 +4,7 @@
 
 1. datas 必须等于上游（上游查无的卡保持基线原样）；
 2. datas 与 texts 的卡号集合必须一致，texts 集合不变、str1~16 零改动；
-3. 每张卡 desc 的头部装饰与尾部环境标记逐字保留；
+3. 每张卡 desc 的头部装饰与尾部环境标记逐字保留（标记被挤到中间后整行丢失也算错）；
 4. 上游有这张卡时 name 与正文必须等于上游，上游查无时不得改动；
 5. 所有登记的卡库 desc 必须是纯 CRLF；
 6. 文本与字段的改动张数（按卡号去重）分别不超过上限。
@@ -17,7 +17,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from sync_text import load_cards, norm_nl, split_desc
+from sync_text import load_cards, norm_nl, split_desc, MARK_ANY
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -134,6 +134,11 @@ def main() -> int:
                 if tail_o != tail_n:
                     errors.append(f"{target.name} {cid}：环境标记被破坏"
                                   f"（{tail_o!r} → {tail_n!r}）")
+                # 标记不在末尾时 tail 两边都是空，只能靠宽松匹配兜住「被吃掉」
+                if sorted(MARK_ANY.findall(old_desc)) != sorted(MARK_ANY.findall(new_desc)):
+                    errors.append(f"{target.name} {cid}：★ 环境标记丢失或被改写"
+                                  f"（{MARK_ANY.findall(old_desc)} → "
+                                  f"{MARK_ANY.findall(new_desc)}）")
 
                 if cid not in cards:
                     if (old_name, norm_nl(old_desc)) != (new_name, norm_nl(new_desc)):

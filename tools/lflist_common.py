@@ -50,6 +50,22 @@ def check_declared(declared: set[Path]) -> None:
              f"未登记会被当成环境外卡，全部分段禁用")
 
 
+MANUAL_HEAD = "## ⚠️ 需人工处理"
+MANUAL_INTRO = "> 下面这些本流程**不会自动改**，脚本也不猜语义，请人工逐项判断。"
+
+
+def manual_block(fragments: list[str]) -> str:
+    """把「需人工处理」的各小节拼成一段；全部为空返回空串。
+
+    各脚本自己只产出 `### 小节`，由调用方决定是合并到 PR 最前面（工作流），
+    还是就地拼成一整段（本地不带 --manual-report 时）。
+    """
+    parts = [f.strip("\n") for f in fragments if f and f.strip()]
+    if not parts:
+        return ""
+    return "\n".join([MANUAL_HEAD, "", MANUAL_INTRO, "", "\n\n".join(parts)]) + "\n"
+
+
 def open_cdb(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
 
