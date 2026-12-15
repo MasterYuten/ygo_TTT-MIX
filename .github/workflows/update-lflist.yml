@@ -1,9 +1,11 @@
 name: 自动更新禁限卡表
 
 # 触发：定时 / 手动 / main 上卡池或脚本有改动
-# 门控：tools/lflist-state.json 记录已同步的上游 cards.cdb 提交，随 PR 提交；
-#       没合并就是没同步，下一轮自动重试。
+# 门控：tools/lflist-state.json 记录已同步的上游 cards.cdb 提交与脚本检查基线，
+#       随 PR 提交；没合并就是没同步，下一轮自动重试。
 # 输出：有 diff 才开 PR（分支 bot/lflist），没 diff 什么都不做。
+# 上游脚本：Fluorohydride/ygopro-scripts 中与 TTT-MIX/script 同名的脚本相对上次基线
+#       有修改时，在 PR 报告顶部提示并附 diff（只比上游新旧版本，不拿上游和本地脚本比内容）。
 
 on:
   schedule:
@@ -38,6 +40,7 @@ on:
       - "tools/build_lflist.py"
       - "tools/adopt_cards.py"
       - "tools/sync_text.py"
+      - "tools/check_upstream_scripts.py"
       - "tools/normalize_text.py"
       - "tools/verify_text.py"
       - "tools/verify_lflist.py"
@@ -57,6 +60,7 @@ concurrency:
 env:
   UPSTREAM_REPO: mycard/ygopro-database
   UPSTREAM_PATH: locales/zh-CN/cards.cdb
+  UPSTREAM_SCRIPTS_REPO: Fluorohydride/ygopro-scripts
 
 jobs:
   check:
@@ -64,6 +68,7 @@ jobs:
     outputs:
       changed: ${{ steps.gate.outputs.changed }}
       sha: ${{ steps.sha.outputs.sha }}
+      scripts_sha: ${{ steps.scripts.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
 
@@ -78,6 +83,47 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "上游 cards.cdb 最新提交：$sha"
 
+      - name: 查上游脚本提交号
+        id: scripts
+        run: |
+          set -euo pipefail
+          # 查不到不阻塞卡库检查：输出留空，门控只按卡库判断
+          if sha=$(curl -fsSL --retry 3 --retry-delay 5 --max-time 30 \
+              -H "Authorization: Bearer ${{ secrets.GITHUB_TOKEN }}" \
+              "https://api.github.com/repos/$UPSTREAM_SCRIPTS_REPO/commits?per_page=1" \
+              | python3 -c "import json,sys; print(json.load(sys.stdin)[0]['sha'])" 2>/dev/null) \
+            && [ -n "$sha" ]; then
+            echo "sha=$sha" >> "$GITHUB_OUTPUT"
+            echo "上游脚本最新提交：$sha"
+          else
+            echo "sha=" >> "$GITHUB_OUTPUT"
+            echo "::warning::无法查询上游脚本提交号，本次只检查卡库"
+          fi
+
+      - name: 探测上游脚本改动
+        id: probe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          head="${{ steps.scripts.outputs.sha }}"
+          need=false
+          if [ -z "$head" ]; then
+            echo "::warning::未取得上游脚本提交号，本次不检查脚本"
+          elif python3 tools/check_upstream_scripts.py --probe \
+              --scripts-dir TTT-MIX/script \
+              --state tools/lflist-state.json \
+              --upstream "$UPSTREAM_SCRIPTS_REPO" \
+              --head "$head" \
+              --result /tmp/scripts-probe.json; then
+            # advance_baseline = 有同名脚本改动 / 首次建立基线 / 基线失效需重置
+            need=$(python3 -c "import json,sys; print('true' if json.load(open(sys.argv[1])).get('advance_baseline') else 'false')" \
+              /tmp/scripts-probe.json 2>/dev/null || echo false)
+          else
+            echo "::warning::上游脚本探测失败，本次不因脚本改动触发更新"
+          fi
+          echo "need=$need" >> "$GITHUB_OUTPUT"
+
       - name: 判断是否已同步
         id: gate
         run: |
@@ -89,12 +135,22 @@ jobs:
               "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8')).get('cards_sha',''))" \
               "$state")
           fi
+          cards_same=false
           if [ -n "$synced" ] && [ "$synced" = "${{ steps.sha.outputs.sha }}" ]; then
+            cards_same=true
+          fi
+          scripts_need="${{ steps.probe.outputs.need }}"
+          if [ "$cards_same" = true ] && [ "$scripts_need" != true ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "已同步到 $synced，跳过"
+            echo "卡库已同步到 $synced，对应脚本无上游改动，跳过"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
-            echo "上游 ${{ steps.sha.outputs.sha }}，仓库记录 ${synced:-无}，需要重建"
+            if [ "$cards_same" = false ]; then
+              echo "卡库：上游 ${{ steps.sha.outputs.sha }}，仓库记录 ${synced:-无}，需要重建"
+            fi
+            if [ "$scripts_need" = true ]; then
+              echo "脚本：上游有与 TTT-MIX/script 同名的脚本改动（或需建立/重置基线），需要检查"
+            fi
           fi
 
   update:
@@ -207,33 +263,74 @@ jobs:
             --baseline /tmp/lflist.baseline.conf \
             --max-new "${{ inputs.max_new || '500' }}"
 
+      - name: 检查上游脚本改动
+        # 只做提醒，不阻塞卡库更新；失败时结果 JSON 标 error，脚本基线不推进。
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python tools/check_upstream_scripts.py \
+            --scripts-dir TTT-MIX/script \
+            --source5 TTT-MIX/5_Neweffect_TTT.cdb \
+            --state tools/lflist-state.json \
+            --upstream "$UPSTREAM_SCRIPTS_REPO" \
+            --head "${{ needs.check.outputs.scripts_sha }}" \
+            --report /tmp/scripts.md \
+            --manual-report /tmp/manual-scripts.md \
+            --detail-report /tmp/detail-scripts.md \
+            --result /tmp/scripts-check.json
+
       - name: 记录同步状态
+        id: state
         run: |
           set -euo pipefail
-          # 上游经常只改文本，重建结果没变；这时不写状态，避免生成一个只改 sha 的 PR。
-          if [ -z "$(git status --porcelain -- TTT-MIX)" ] && [ -f tools/lflist-state.json ]; then
-            echo "禁表与卡池无变化，状态文件保持原样"
-            exit 0
-          fi
           python - <<'PY'
-          import datetime, hashlib, json, pathlib, sys
+          import datetime, hashlib, json, os, pathlib, subprocess
           p = pathlib.Path("tools/lflist-state.json")
-          state = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
-          sha = "${{ needs.check.outputs.sha }}"
+          old = json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+          state = dict(old)
+          cards_sha = "${{ needs.check.outputs.sha }}"
           digest = hashlib.sha256(pathlib.Path("TTT-MIX/lflist.conf").read_bytes()).hexdigest()
-          # 没变就不写：generated_at 每次不同，否则合并后会再冒出一个只改时间戳的 PR。
-          if state.get("cards_sha") == sha and state.get("lflist_sha256") == digest:
+          # 上游经常只改文本，重建结果没变；没有卡池改动时不动 cards_sha，避免只改 sha 的 PR。
+          pool_changed = bool(subprocess.check_output(
+              ["git", "status", "--porcelain", "--", "TTT-MIX"], text=True).strip())
+          res_path = pathlib.Path("/tmp/scripts-check.json")
+          result = {}
+          if res_path.exists():
+              try:
+                  result = json.loads(res_path.read_text(encoding="utf-8"))
+              except json.JSONDecodeError:
+                  result = {}
+          scripts_ok = result.get("status") == "ok" and bool(result.get("head"))
+          # 脚本基线是「提醒」的门控：出现同名脚本改动、首次建立基线、基线失效，或本 PR
+          # 本来就有卡池改动时才推进；上游只改无关脚本不会单独为此开 PR。
+          advance_scripts = scripts_ok and (
+              result.get("advance_baseline") or pool_changed)
+          if pool_changed:
+              if state.get("cards_sha") != cards_sha:
+                  state["upstream"] = "mycard/ygopro-database"
+                  state["cards_sha"] = cards_sha
+              if state.get("lflist_sha256") != digest:
+                  state["lflist_sha256"] = digest
+          if advance_scripts and state.get("scripts_sha") != result["head"]:
+              state["scripts_upstream"] = result.get("upstream") or "Fluorohydride/ygopro-scripts"
+              state["scripts_sha"] = result["head"]
+          keys = ("cards_sha", "lflist_sha256", "scripts_sha")
+          changed_keys = {k for k in keys if old.get(k) != state.get(k)}
+          if not changed_keys:
               print("同步状态未变化，保持原样")
-              sys.exit(0)
-          state.update({
-              "upstream": "mycard/ygopro-database",
-              "cards_sha": sha,
-              "lflist_sha256": digest,
-              "generated_at": datetime.datetime.now(datetime.timezone.utc)
-                  .strftime("%Y-%m-%dT%H:%M:%SZ"),
-          })
-          p.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          print(json.dumps(state, ensure_ascii=False, indent=2))
+              only_scripts = "false"
+          else:
+              state["generated_at"] = datetime.datetime.now(datetime.timezone.utc) \
+                  .strftime("%Y-%m-%dT%H:%M:%SZ")
+              p.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+              print(json.dumps(state, ensure_ascii=False, indent=2))
+              only_scripts = "true" if changed_keys == {"scripts_sha"} else "false"
+          # 供「开 PR」决定标题；直接写 GITHUB_OUTPUT，避免日志混进输出文件
+          out = os.environ.get("GITHUB_OUTPUT")
+          if out:
+              with open(out, "a", encoding="utf-8") as fh:
+                  fh.write(f"only_scripts={only_scripts}\n")
           PY
 
       - name: 汇总报告
@@ -247,10 +344,10 @@ jobs:
             echo
           }
           {
-            # 两条人工待办（覆盖层命中 / 6 号库缺异画行）合成一节放最前面，
-            # 否则维护者会在一长串摘要里漏掉，或者要翻两个地方分别看
+            # 各条人工待办（上游脚本改动 / 覆盖层命中 / 6 号库缺异画行）合成一节放最前面，
+            # 否则维护者会在一长串摘要里漏掉，或者要翻几个地方分别看
             manual=()
-            for f in /tmp/manual-sync.md /tmp/manual-adopt.md; do
+            for f in /tmp/manual-scripts.md /tmp/manual-sync.md /tmp/manual-adopt.md; do
               if [ -s "$f" ]; then manual+=("$f"); fi
             done
             if [ ${#manual[@]} -gt 0 ]; then
@@ -265,11 +362,12 @@ jobs:
             fi
             # 合并即生效的副作用，紧跟其后说明
             if [ -n "$(git status --porcelain -- tools/lflist-state.json)" ]; then
-              echo "> 合并本 PR 会把 \`tools/lflist-state.json\` 的 \`cards_sha\` 一起写入，"
-              echo "> 之后的定时任务才会认为这个上游版本已同步。"
+              echo "> 合并本 PR 会把 \`tools/lflist-state.json\` 的上游记录（\`cards_sha\` / \`scripts_sha\`）一起写入，"
+              echo "> 之后的定时任务才会认为对应上游版本已处理（脚本提醒基线也随之推进）。"
               echo
             fi
-            # 四份报告自带标题，正文里的明细是展开的，不再收进 <details>
+            # 各份报告自带标题，正文里的明细是展开的，不再收进 <details>
+            emit /tmp/scripts.md "上游脚本检查：**步骤未运行，没有生成报告**"
             emit /tmp/normalize.md "行尾统一：**步骤未运行，没有生成报告**"
             emit /tmp/text.md "卡片同步：**步骤未运行，没有生成报告**"
             emit /tmp/adopt.md "异画收录：**步骤未运行，没有生成报告**"
@@ -310,8 +408,9 @@ jobs:
             TTT-MIX/pics
             tools/lflist-state.json
           commit-message: |
-            自动更新卡池、效果文本与禁限表（${{ github.run_id }}）
+            ${{ steps.state.outputs.only_scripts == 'true' && '上游脚本检查更新' || '自动更新卡池、效果文本与禁限表' }}（${{ github.run_id }}）
 
             上游 cards.cdb ${{ needs.check.outputs.sha }}
-          title: 自动更新卡池、效果文本与禁限表
+            上游脚本 ${{ needs.check.outputs.scripts_sha }}
+          title: "${{ steps.state.outputs.only_scripts == 'true' && '上游脚本检查更新（请查看报告）' || '自动更新卡池、效果文本与禁限表' }}"
           body-path: /tmp/pr-body.md
