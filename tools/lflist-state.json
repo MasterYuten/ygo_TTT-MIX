@@ -1,8 +1,8 @@
 {
   "upstream": "mycard/ygopro-database",
-  "cards_sha": "38d32995b009749da730be15561a243ec4b32729",
+  "cards_sha": "d8bdbe1a65034ed64a83f2d6979c0e7d64f7fff9",
   "lflist_sha256": "74e0e03046baa96ddc39865e049ffa4797762f4579b004e654233a3ffb0d4287",
-  "generated_at": "2026-12-24T06:30:27Z",
+  "generated_at": "2026-12-26T13:35:09Z",
   "scripts_upstream": "Fluorohydride/ygopro-scripts",
   "scripts_sha": "032545d1b1911be036e1017202eba4fdca112fe7"
 }
